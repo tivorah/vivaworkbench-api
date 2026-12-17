@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 import { participantStatuses } from "../domain.js";
+import { diff } from "../audit/redact.js";
 import { can, requirePermission } from "../auth/permissions.js";
 import { pageQuery } from "../http/pagination.js";
 
@@ -85,10 +86,13 @@ export const participantRoutes: FastifyPluginAsync = async (app) => {
     const parsed = participantUpdate.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: { code: "VALIDATION_FAILED", message: "Check the participant details", fields: parsed.error.flatten().fieldErrors } });
     const principal = request.principal!;
+    const found = await app.repository.getParticipant(principal.organisation.id, params.data.participantId).catch(() => undefined);
+    const before = found ? { ...found } : undefined; // a copy: the in-memory store updates the record in place
     const participant = await app.repository.updateParticipant(principal.organisation.id, params.data.participantId, parsed.data);
     if (!participant) return reply.code(404).send({ error: { code: "NOT_FOUND", message: "Participant not found" } });
-    // The audit entry records which fields changed, never their values.
-    await app.repository.appendAudit({ organisationId: principal.organisation.id, actorUserId: principal.id, action: "participant.updated", entityType: "participant", entityId: participant.id, requestId: request.id, ipAddress: request.ip, metadata: { fields: Object.keys(parsed.data) } });
+    // The audit entry records which fields changed; values only for plain facts such as the status (audit/redact.ts), never personal details.
+    const changes = before ? diff(before as unknown as Record<string, unknown>, participant as unknown as Record<string, unknown>, Object.keys(parsed.data)) : { fields: Object.keys(parsed.data) };
+    await app.repository.appendAudit({ organisationId: principal.organisation.id, actorUserId: principal.id, action: "participant.updated", entityType: "participant", entityId: participant.id, requestId: request.id, ipAddress: request.ip, metadata: { fields: Object.keys(parsed.data) }, changes });
     return { data: participant };
   });
 };

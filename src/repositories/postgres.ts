@@ -3,12 +3,12 @@ import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { createDatabaseClient } from "../db/connection.js";
 import { agreementTransitions } from "../domain.js";
-import type { AgreementStatus, AuditEvent, Candidate, CandidateStage, Employee, FinanceSnapshot, FinanceSummary, IntegrationConnection, Job, Participant, ParticipantContact, ParticipantDocument, ParticipantNote, ParticipantPlan, ParticipantRecordData, ParticipantStatus, ParticipantSummary, Role, ServiceAgreement, Shift, StoredUser, WorkforceSummary, InvitationLookup, MembershipStatus, OrganisationMember, OrganisationRole, OrganisationRoleInput, PendingInvitation, PermissionMap, ShiftNote } from "../domain.js";
+import type { AgreementStatus, AuditEntry, AuditEvent, AuditOptions, AuditPage, AuditQuery, Candidate, CandidateStage, Employee, FinanceSnapshot, FinanceSummary, IntegrationConnection, Job, Participant, ParticipantContact, ParticipantDocument, ParticipantNote, ParticipantPlan, ParticipantRecordData, ParticipantStatus, ParticipantSummary, Role, ServiceAgreement, Shift, StoredUser, WorkforceSummary, InvitationLookup, MembershipStatus, OrganisationMember, OrganisationRole, OrganisationRoleInput, PendingInvitation, PermissionMap, ShiftNote } from "../domain.js";
 import { auditEvents, candidates, employees, integrationConnections, invitations, invoices, jobs, memberships, notificationReads, organisationRoles, organisations, participantConsents, participantDocuments, participantNotes, participantPlans, participantRepresentatives, participants, payrollLines, payPeriods, referrals, serviceAgreements, shiftNotes, shifts, users } from "../db/schema.js";
 import { databaseCode, isMissingRelation, isUniqueViolation } from "../http/errors.js";
 import { builtInRoleLabels } from "../auth/permissions.js";
 import { workspaceTimeZone } from "../http/time-zone.js";
-import { listLimits, NOTIFICATION_READ_KEYS_MAX, PARTICIPANT_DOCUMENTS_MAX, RECORD_SHIFT_WINDOW_DAYS, recordLimits, resolvePage, resolveShiftWindow, timelineAuditActions } from "./repository.js";
+import { decodeAuditCursor, encodeAuditCursor, listLimits, NOTIFICATION_READ_KEYS_MAX, PARTICIPANT_DOCUMENTS_MAX, RECORD_SHIFT_WINDOW_DAYS, recordLimits, resolvePage, resolveShiftWindow, timelineAuditActions } from "./repository.js";
 import { jobWorkTypeWord, searchWords, type CreateShiftOfferResult, type PublicJobQuery, type RespondShiftOfferResult, type ShiftOffer, type ShiftOfferStatus, type UserWorkspace, type ApplyLevel, type ApplySettings, type CandidateDocument, type CandidateDocumentKind } from "./repository.js";
 import type { AgreementInput, AgreementResult, AgreementStatusResult, ContactInput, CreateCandidateInput, CreateEmployeeInput, CreateJobInput, CreateParticipantInput, CreateShiftInput, DocumentInput, DocumentResult, ListPage, NoteInput, PlanInput, PlanResult, RegisterWorkspaceInput, Repository, ShiftQuery, UpdateJobInput, UpdateParticipantInput, UpdateShiftInput, UpdateShiftResult, AcceptInvitationInput, CreateShiftNoteInput, ReviseShiftNoteInput, ShiftNoteAudio, ShiftNoteQuery, SignInHold } from "./repository.js";
 
@@ -294,7 +294,7 @@ export class PostgresRepository implements Repository {
       optional(this.db.select({ ...noteColumns, authorFirstName: users.firstName, authorLastName: users.lastName }).from(participantNotes).leftJoin(users, eq(users.id, participantNotes.authorUserId))
         .where(mine(participantNotes)).orderBy(desc(participantNotes.createdAt)).limit(recordLimits.notes)),
       options.includeShifts ? this.listShifts(organisationId, { participantId, from: new Date(now - RECORD_SHIFT_WINDOW_DAYS * DAY_MS), to: new Date(now + RECORD_SHIFT_WINDOW_DAYS * DAY_MS) }) : Promise.resolve([]),
-      this.db.select({ id: auditEvents.id, action: auditEvents.action, createdAt: auditEvents.createdAt, metadata: auditEvents.metadata, actorFirstName: users.firstName, actorLastName: users.lastName }).from(auditEvents).leftJoin(users, eq(users.id, auditEvents.actorUserId))
+      this.db.select({ id: auditEvents.id, action: auditEvents.action, createdAt: auditEvents.createdAt, metadata: auditEvents.metadata, actorName: auditEvents.actorName, actorFirstName: users.firstName, actorLastName: users.lastName }).from(auditEvents).leftJoin(users, eq(users.id, auditEvents.actorUserId))
         .where(and(eq(auditEvents.organisationId, organisationId), eq(auditEvents.entityType, "participant"), eq(auditEvents.entityId, participantId), inArray(auditEvents.action, [...timelineAuditActions])))
         .orderBy(desc(auditEvents.createdAt)).limit(recordLimits.activity),
     ]);
@@ -309,7 +309,7 @@ export class PostgresRepository implements Repository {
       documents: (documents ?? []).map((row) => mapDocument(row, fullName(row.uploaderFirstName, row.uploaderLastName))),
       notes: (notes ?? []).map((row) => mapNote(row, fullName(row.authorFirstName, row.authorLastName))),
       shifts: shiftRows.slice(0, recordLimits.shifts),
-      activity: activity.map((row) => ({ id: row.id, action: row.action, at: iso(row.createdAt), actor: fullName(row.actorFirstName, row.actorLastName), metadata: row.metadata })),
+      activity: activity.map((row) => ({ id: row.id, action: row.action, at: iso(row.createdAt), actor: fullName(row.actorFirstName, row.actorLastName) ?? row.actorName ?? undefined, metadata: row.metadata })),
       available: { notes: notes !== undefined, documents: documents !== undefined, shifts: options.includeShifts },
     };
   }
@@ -582,7 +582,62 @@ export class PostgresRepository implements Repository {
     const [row] = await this.db.insert(invitations).values({ organisationId, invitedBy: actorUserId, email: email.toLowerCase(), role, tokenHash, expiresAt, customRoleId: customRoleId ?? null }).returning();
     if (!row) throw new Error("INVITATION_CREATE_FAILED"); return { id: row.id, email: row.email, role: row.role, expiresAt: row.expiresAt.toISOString() };
   }
-  async appendAudit(event: AuditEvent) { await this.db.insert(auditEvents).values({ organisationId: event.organisationId, actorUserId: event.actorUserId, action: event.action, entityType: event.entityType, entityId: event.entityId, requestId: event.requestId, ipAddress: event.ipAddress, metadata: event.metadata ?? {} }); }
+  async appendAudit(event: AuditEvent) {
+    const base = { organisationId: event.organisationId, actorUserId: event.actorUserId, action: event.action, entityType: event.entityType, entityId: event.entityId, requestId: event.requestId, ipAddress: event.ipAddress, metadata: event.metadata ?? {} };
+    // The person's name as it is now, kept with the entry so later changes to their sign-in never rewrite history.
+    const actorName = event.actorName ?? (event.actorUserId ? sql`(select nullif(trim(concat_ws(' ', first_name, last_name)), '') from users where id = ${event.actorUserId})` : null);
+    try {
+      await this.db.insert(auditEvents).values({ ...base, actorName, summary: event.summary, changes: event.changes as Record<string, unknown> | undefined, userAgent: event.userAgent });
+    } catch (error) {
+      // Before migration 0048 the log has no name, summary, changes or user-agent columns: keep recording what it can hold.
+      if (databaseCode(error) !== "42703") throw error;
+      await this.db.execute(sql`insert into audit_events (organisation_id, actor_user_id, action, entity_type, entity_id, request_id, ip_address, metadata)
+        values (${base.organisationId ?? null}, ${base.actorUserId ?? null}, ${base.action}, ${base.entityType}, ${base.entityId ?? null}, ${base.requestId ?? null}, ${base.ipAddress ?? null}, ${JSON.stringify(base.metadata)}::jsonb)`);
+    }
+  }
+  async listAuditEvents(organisationId: string, query: AuditQuery): Promise<AuditPage> {
+    const cursor = decodeAuditCursor(query.cursor);
+    const term = query.text?.trim();
+    const like = term ? `%${term.replace(/[\\%_]/g, (character) => `\\${character}`)}%` : undefined;
+    const conditions = [
+      sql`a.organisation_id = ${organisationId}`,
+      query.from ? sql`a.created_at >= ${query.from}::timestamptz` : undefined,
+      query.to ? sql`a.created_at < ${query.to}::timestamptz` : undefined,
+      query.actorUserId ? sql`a.actor_user_id = ${query.actorUserId}::uuid` : undefined,
+      query.entityType ? sql`a.entity_type = ${query.entityType}` : undefined,
+      query.entityId ? sql`a.entity_id = ${query.entityId}` : undefined,
+      query.action ? (query.action.endsWith(".") ? sql`a.action like ${`${query.action.replace(/[\\%_]/g, (character) => `\\${character}`)}%`}` : sql`a.action = ${query.action}`) : undefined,
+      like ? sql`(a.summary ilike ${like} or a.action ilike ${like} or a.actor_name ilike ${like} or a.entity_type ilike ${like} or a.entity_id ilike ${like})` : undefined,
+      cursor ? sql`(a.created_at, a.id) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)` : undefined,
+    ].filter((condition): condition is NonNullable<typeof condition> => Boolean(condition));
+    const rows = await this.db.execute(sql`select a.id, a.action, a.entity_type, a.entity_id, a.actor_user_id, a.actor_name, a.summary, a.changes, a.metadata, a.ip_address, a.user_agent, a.request_id,
+        to_char(a.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at
+      from audit_events a where ${sql.join(conditions, sql` and `)}
+      order by a.created_at desc, a.id desc limit ${query.limit + 1}`) as unknown as Array<Record<string, unknown>>;
+    const page = rows.slice(0, query.limit);
+    const text = (value: unknown) => (typeof value === "string" && value ? value : undefined);
+    const items: AuditEntry[] = page.map((row) => ({
+      id: row.id as string, at: new Date(row.at as string).toISOString(),
+      ...(row.actor_user_id || row.actor_name ? { actor: { id: text(row.actor_user_id), name: text(row.actor_name) ?? "Unknown person" } } : {}),
+      action: row.action as string, summary: text(row.summary) ?? (row.action as string), entityType: row.entity_type as string, entityId: text(row.entity_id),
+      changes: (row.changes as AuditEntry["changes"]) ?? undefined, metadata: (row.metadata as Record<string, unknown>) ?? {},
+      ipAddress: text(row.ip_address), userAgent: text(row.user_agent), requestId: text(row.request_id),
+    }));
+    const last = page.at(-1);
+    return { items, ...(rows.length > query.limit && last ? { nextCursor: encodeAuditCursor(last.at as string, last.id as string) } : {}) };
+  }
+  async auditOptions(organisationId: string): Promise<AuditOptions> {
+    const [actors, entityTypes, actions] = await Promise.all([
+      this.db.execute(sql`select distinct on (actor_user_id) actor_user_id as id, coalesce(actor_name, 'Unknown person') as name from audit_events
+        where organisation_id = ${organisationId} and actor_user_id is not null order by actor_user_id, (actor_name is null), created_at desc`) as unknown as Promise<Array<{ id: string; name: string }>>,
+      this.db.execute(sql`select distinct entity_type from audit_events where organisation_id = ${organisationId} order by 1 limit 200`) as unknown as Promise<Array<{ entity_type: string }>>,
+      this.db.execute(sql`select distinct action from audit_events where organisation_id = ${organisationId} order by 1 limit 500`) as unknown as Promise<Array<{ action: string }>>,
+    ]);
+    return {
+      actors: [...actors].map((row) => ({ id: row.id, name: row.name })).sort((a, b) => a.name.localeCompare(b.name)),
+      entityTypes: [...entityTypes].map((row) => row.entity_type), actions: [...actions].map((row) => row.action),
+    };
+  }
   async getIntegration(organisationId: string, provider: string) { const [row] = await this.db.select().from(integrationConnections).where(and(eq(integrationConnections.organisationId, organisationId), eq(integrationConnections.provider, provider), eq(integrationConnections.isActive, true))).limit(1); return row ? this.mapIntegration(row) : undefined; }
   async saveIntegration(connection: IntegrationConnection) { const values = { organisationId: connection.organisationId, provider: connection.provider, status: connection.status, externalTenantId: connection.externalTenantId, externalTenantName: connection.externalTenantName, accessTokenEncrypted: connection.accessTokenEncrypted, refreshTokenEncrypted: connection.refreshTokenEncrypted, accessTokenExpiresAt: new Date(connection.accessTokenExpiresAt), scopes: connection.scopes, settings: connection.settings, lastSyncAt: connection.lastSyncAt ? new Date(connection.lastSyncAt) : null, lastSyncStatus: connection.lastSyncStatus, lastError: connection.lastError, isActive: true, updatedAt: new Date() }; const [row] = await this.db.insert(integrationConnections).values({ id: connection.id, ...values }).onConflictDoUpdate({ target: [integrationConnections.organisationId, integrationConnections.provider], set: values }).returning(); if (!row) throw new Error("INTEGRATION_SAVE_FAILED"); return this.mapIntegration(row); }
   async holdSignIn(hold: SignInHold) {

@@ -1,4 +1,4 @@
-import type { AgreementStatus, AuditEvent, Candidate, CandidateStage, DocumentCategory, Employee, FinanceSnapshot, FinanceSummary, IntegrationConnection, Job, Membership, NoteCategory, Organisation, Participant, ParticipantContact, ParticipantDocument, ParticipantNote, ParticipantPlan, ParticipantRecordData, ParticipantStatus, ParticipantSummary, PlanManagement, Role, ServiceAgreement, Shift, StoredUser, WorkforceSummary , InvitationLookup, MembershipStatus, OrganisationMember, OrganisationRole, OrganisationRoleInput, PendingInvitation, ShiftNote, ShiftNoteKind, ShiftNoteSource, ShiftNoteStatus, Wellbeing } from "../domain.js";
+import type { AgreementStatus, AuditEvent, AuditOptions, AuditPage, AuditQuery,Candidate, CandidateStage, DocumentCategory, Employee, FinanceSnapshot, FinanceSummary, IntegrationConnection, Job, Membership, NoteCategory, Organisation, Participant, ParticipantContact, ParticipantDocument, ParticipantNote, ParticipantPlan, ParticipantRecordData, ParticipantStatus, ParticipantSummary, PlanManagement, Role, ServiceAgreement, Shift, StoredUser, WorkforceSummary , InvitationLookup, MembershipStatus, OrganisationMember, OrganisationRole, OrganisationRoleInput, PendingInvitation, ShiftNote, ShiftNoteKind, ShiftNoteSource, ShiftNoteStatus, Wellbeing } from "../domain.js";
 
 export interface RegisterWorkspaceInput { authUserId: string; organisationName: string; firstName: string; lastName: string; email: string; }
 export interface CreateJobInput { title: string; location: string; employmentType: string; description: string; status: "draft" | "open"; channels: string[]; }
@@ -99,6 +99,18 @@ export function resolveShiftWindow(query?: ShiftQuery, now = new Date()) {
 
 /** How many read fingerprints are kept per user per organisation (oldest are dropped first). */
 export const NOTIFICATION_READ_KEYS_MAX = 200;
+
+/** Most audit entries one page returns, and the most one CSV export holds. */
+export const AUDIT_PAGE_MAX = 200;
+export const AUDIT_EXPORT_MAX = 10_000;
+/** A page boundary in the audit log: the last entry's time (to the microsecond, as stored) and id. */
+export const encodeAuditCursor = (at: string, id: string) => Buffer.from(`${at}|${id}`, "utf8").toString("base64url");
+export function decodeAuditCursor(cursor: string | undefined): { at: string; id: string } | undefined {
+  if (!cursor) return undefined;
+  const [at, id] = Buffer.from(cursor, "base64url").toString("utf8").split("|");
+  if (!at || !id || Number.isNaN(Date.parse(at)) || !/^[0-9a-f-]{36}$/i.test(id)) return undefined;
+  return { at, id };
+}
 
 export interface Repository {
   registerWorkspace(input: RegisterWorkspaceInput): Promise<{ user: StoredUser; organisation: Organisation; membership: Membership }>;
@@ -221,6 +233,10 @@ export interface Repository {
   /** Adds fingerprints to the user's read set (deduplicated, newest `NOTIFICATION_READ_KEYS_MAX` kept). */
   markNotificationsRead(organisationId: string, userId: string, keys: string[]): Promise<void>;
   appendAudit(event: AuditEvent): Promise<void>;
+  /** The business's audit log, newest first, filtered and paged (see AuditQuery). Only this organisation's entries. */
+  listAuditEvents(organisationId: string, query: AuditQuery): Promise<AuditPage>;
+  /** The actors, record types and actions in this business's audit log, for the audit page's filters. */
+  auditOptions(organisationId: string): Promise<AuditOptions>;
   close(): Promise<void>;
 }
 

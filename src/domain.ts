@@ -130,7 +130,26 @@ export interface ParticipantRecord extends Omit<ParticipantRecordData, "activity
 /** Optional directory enrichment: the plan that covers today (or the most recent one) and the next shift that has not started. */
 export interface ParticipantSummary { participantId: string; currentPlan?: { management: PlanManagement; startsOn: string; endsOn: string; totalBudget: number }; nextShiftAt?: string; }
 
-export interface AuditEvent { organisationId?: string; actorUserId?: string; action: string; entityType: string; entityId?: string; requestId?: string; ipAddress?: string; metadata?: Record<string, unknown>; }
+/**
+ * One entry for the audit log (append-only). `actorName`, `summary`, `userAgent`, `requestId` and `ipAddress` are filled
+ * in by the recorder (audit/recorder.ts) from the request when the caller leaves them out. `changes` holds which fields
+ * changed and, for plain non-sensitive values only, what they changed from or to. Never secrets, hashes or tokens.
+ */
+export interface AuditEvent {
+  organisationId?: string; actorUserId?: string; actorName?: string; action: string; entityType: string; entityId?: string; summary?: string;
+  changes?: AuditChanges; requestId?: string; ipAddress?: string; userAgent?: string; metadata?: Record<string, unknown>;
+}
+export interface AuditChanges { fields?: string[]; before?: Record<string, unknown>; after?: Record<string, unknown>; }
+/** An audit log entry as the audit page shows it. */
+export interface AuditEntry {
+  id: string; at: string; actor?: { id?: string; name: string }; action: string; summary: string; entityType: string; entityId?: string;
+  changes?: AuditChanges; metadata: Record<string, unknown>; ipAddress?: string; userAgent?: string; requestId?: string;
+}
+/** Filters for the audit log. `from` is inclusive and `to` exclusive (ISO times). `cursor` comes from the previous page. */
+export interface AuditQuery { from?: string; to?: string; actorUserId?: string; entityType?: string; entityId?: string; action?: string; text?: string; cursor?: string; limit: number; }
+export interface AuditPage { items: AuditEntry[]; nextCursor?: string; }
+/** What the audit page's filters can offer: the actors, record types and actions this business's log holds. */
+export interface AuditOptions { actors: Array<{ id: string; name: string }>; entityTypes: string[]; actions: string[]; }
 
 export interface IntegrationConnection {
   id: string; organisationId: string; provider: string; status: "connected" | "error";

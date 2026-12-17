@@ -47,7 +47,9 @@ const rank = (plan?: PlanKey) => (plan ? billingPlans[plan].rank : 0);
 const lapsedAllowed = [
   /^\/auth\//, /^\/me\//, /^\/billing\//, /^\/public\//, /^\/client-errors$/, /^\/notifications\//, /^\/workers\//,
   /^\/incidents/, /^\/shift-notes\//, /^\/shifts\/:shiftId\/(notes|draft-note|transcribe|clock-in|clock-out|:action)$/,
-  /^\/access\/members\//, /^\/access\/invitations\/:id$/, /^\/employees\/:id\/app-access/, /^\/dashboard\/layout$/, /^\/security/, /^\/access-code\//,
+  /^\/access\/members\//, /^\/access\/invitations\/:id$/, /^\/employees\/:id\/app-access/, /^\/dashboard\/layout$/, /^\/onboarding$/, /^\/security/, /^\/access-code\//,
+  // A business whose plan has lapsed can always take its records with it.
+  /^\/data-exports/,
 ];
 /** Features above Starter, by route, for changes (reading what is already there is never blocked). */
 const writeRules: Array<[RegExp, PlanKey, string]> = [

@@ -300,6 +300,41 @@ test("cookie mutations reject a foreign origin and login rate limit is enforced"
   } finally { await app.close(); }
 });
 
+test("health checks answer without a session, say nothing extra, and every response carries the security headers", async () => {
+  const app = buildApp({ repository: new MemoryRepository(), authSecret: "test-secret-that-is-long-enough-1234", logger: false });
+  try {
+    const ready = await app.inject({ method: "GET", url: "/health/ready" });
+    assert.equal(ready.statusCode, 200);
+    assert.deepEqual(ready.json(), { status: "ok" });
+    const live = await app.inject({ method: "GET", url: "/health" });
+    assert.equal(live.headers["strict-transport-security"], "max-age=63072000; includeSubDomains");
+    assert.equal(live.headers["x-frame-options"], "DENY");
+    assert.equal(live.headers["x-content-type-options"], "nosniff");
+    assert.equal(live.headers["referrer-policy"], "no-referrer");
+    assert.match(String(live.headers["content-security-policy"]), /default-src 'none'.*frame-ancestors 'none'/);
+    assert.equal(live.headers["cache-control"], "no-store");
+  } finally { await app.close(); }
+});
+
+test("in production the web origins must be set, exact and https", () => {
+  const prior = { NODE_ENV: process.env.NODE_ENV, WEB_ORIGINS: process.env.WEB_ORIGINS, WEB_ORIGIN: process.env.WEB_ORIGIN, BETTER_AUTH_URL: process.env.BETTER_AUTH_URL };
+  const restore = (name: keyof typeof prior) => { if (prior[name] === undefined) delete process.env[name]; else process.env[name] = prior[name]; };
+  try {
+    process.env.NODE_ENV = "production";
+    process.env.BETTER_AUTH_URL = "https://api.example.test";
+    delete process.env.WEB_ORIGIN;
+    delete process.env.WEB_ORIGINS;
+    const build = () => buildApp({ repository: new MemoryRepository(), authSecret: "test-secret-that-is-long-enough-1234", logger: false });
+    assert.throws(build, /WEB_ORIGINS is required/);
+    for (const bad of ["http://app.example.test", "*", "https://app.example.test/path", "https://*.example.test"]) {
+      process.env.WEB_ORIGINS = `https://app.example.test,${bad}`;
+      assert.throws(build, /exact https:\/\/ origins/, bad);
+    }
+    process.env.WEB_ORIGINS = "https://app.example.test, https://www.example.test/";
+    void build().close();
+  } finally { (["NODE_ENV", "WEB_ORIGINS", "WEB_ORIGIN", "BETTER_AUTH_URL"] as const).forEach(restore); }
+});
+
 test("remote database connections require TLS and production certificate verification", async () => {
   const priorCa = process.env.DATABASE_CA_CERT;
   const priorNodeEnv = process.env.NODE_ENV;

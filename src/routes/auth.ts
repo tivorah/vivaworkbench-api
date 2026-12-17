@@ -98,12 +98,26 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
+  /**
+   * A failed sign-in, in the audit log of every business the sign-in belongs to (an unknown email belongs to none, so
+   * its entry is kept without a business). The email is masked; the password attempt is never recorded.
+   */
+  async function auditFailedSignIn(request: FastifyRequest, attempted: string, userId: string | undefined, reason: string, mobile: boolean) {
+    try {
+      const metadata = { email: maskEmail(attempted), reason, mobile };
+      const workspaces = userId ? (await app.repository.listUserWorkspaces(userId)).slice(0, 20) : [];
+      if (!workspaces.length) { await app.repository.appendAudit({ actorUserId: userId, action: "session.failed", entityType: "user", entityId: userId, requestId: request.id, ipAddress: request.ip, metadata }); return; }
+      for (const workspace of workspaces) await app.repository.appendAudit({ organisationId: workspace.organisation.id, actorUserId: userId, action: "session.failed", entityType: "user", entityId: userId, requestId: request.id, ipAddress: request.ip, metadata });
+    } catch (error) { request.log.error({ reason: (error as Error)?.message?.slice(0, 160) }, "failed sign-in could not be audited"); }
+  }
+
   async function signIn(request: FastifyRequest, reply: FastifyReply, mobile: boolean) {
     const parsed = z.object({ email, password: z.string().min(1).max(128) }).safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: { code: "VALIDATION_FAILED", message: "Enter a valid email and password" } });
     const user = await app.repository.findUserByEmail(parsed.data.email);
     if (!user || !user.isActive) {
       await spendVerification(parsed.data.password);
+      await auditFailedSignIn(request, parsed.data.email, user?.id, user ? "account_switched_off" : "unknown_account", mobile);
       return reply.code(401).send({ error: { code: "INVALID_CREDENTIALS", message: "Email or password is incorrect" } });
     }
     const authResponse = await callAuth(app, "sign-in/email", parsed.data, request);
@@ -114,6 +128,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
           return reply.code(403).send({ error: { code: "ORIGIN_FORBIDDEN", message: "Open VivaWorkbench from an allowed web address and try again" } });
         }
       }
+      await auditFailedSignIn(request, parsed.data.email, user.id, "wrong_password", mobile);
       return reply.code(401).send({ error: { code: "INVALID_CREDENTIALS", message: "Email or password is incorrect" } });
     }
     const result = await authResponse.json() as { token?: string; user?: { id?: string } };
@@ -173,6 +188,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
         if (challenge.organisationId) await app.repository.appendAudit({ organisationId: challenge.organisationId, actorUserId: challenge.userId, action: "session.code_locked", entityType: "user", entityId: challenge.userId, requestId: request.id, ipAddress: request.ip });
         return reply.code(429).send({ error: { code: "CODE_LOCKED", message: "Too many wrong codes. Enter your email and password again to get a new one." } });
       }
+      if (challenge.organisationId) await app.repository.appendAudit({ organisationId: challenge.organisationId, actorUserId: challenge.userId, action: "session.code_failed", entityType: "user", entityId: challenge.userId, requestId: request.id, ipAddress: request.ip, metadata: { attemptsLeft: left } });
       return reply.code(400).send({ error: { code: "CODE_INCORRECT", message: `That code isn’t right. ${left} ${left === 1 ? "try" : "tries"} left.`, attemptsLeft: left } });
     }
     if (!(await twoStep.consume(challenge.id))) return challengeGone(reply);
@@ -454,9 +470,9 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     if (!store) return accessUnavailable(reply);
     if (!(await store.lookup(parsed.data.code))) return codeUnavailable(reply);
     const user = await app.repository.findUserByEmail(parsed.data.email);
-    if (!user || !user.isActive) { await spendVerification(parsed.data.password); return reply.code(401).send({ error: { code: "INVALID_CREDENTIALS", message: "Email or password is incorrect" } }); }
+    if (!user || !user.isActive) { await spendVerification(parsed.data.password); await auditFailedSignIn(request, parsed.data.email, user?.id, user ? "account_switched_off" : "unknown_account", parsed.data.mobile); return reply.code(401).send({ error: { code: "INVALID_CREDENTIALS", message: "Email or password is incorrect" } }); }
     const authResponse = await callAuth(app, "sign-in/email", { email: parsed.data.email, password: parsed.data.password }, request);
-    if (!authResponse.ok) return reply.code(401).send({ error: { code: "INVALID_CREDENTIALS", message: "Email or password is incorrect" } });
+    if (!authResponse.ok) { await auditFailedSignIn(request, parsed.data.email, user.id, "wrong_password", parsed.data.mobile); return reply.code(401).send({ error: { code: "INVALID_CREDENTIALS", message: "Email or password is incorrect" } }); }
     const result = await authResponse.json() as { token?: string; user?: { id?: string } };
     if (result.user?.id !== user.id) throw new Error("AUTH_IDENTITY_MISMATCH");
     const token = authResponse.headers.get("set-auth-token") ?? result.token;

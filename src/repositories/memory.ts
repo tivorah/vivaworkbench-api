@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { agreementTransitions } from "../domain.js";
 import { builtInRoleLabels } from "../auth/permissions.js";
 import type { InvitationLookup, MembershipStatus, OrganisationMember, OrganisationRole, OrganisationRoleInput, PendingInvitation, ShiftNote } from "../domain.js";
-import type { AgreementStatus, AuditEvent, Candidate, CandidateStage, Employee, FinanceSnapshot, FinanceSummary, IntegrationConnection, Job, Membership, Organisation, Participant, ParticipantContact, ParticipantConsent, ParticipantDocument, ParticipantNote, ParticipantPlan, ParticipantRecordData, ParticipantStatus, ParticipantSummary, Role, ServiceAgreement, Shift, StoredUser, WorkforceSummary } from "../domain.js";
-import { listLimits, NOTIFICATION_READ_KEYS_MAX, PARTICIPANT_DOCUMENTS_MAX, RECORD_SHIFT_WINDOW_DAYS, recordLimits, resolvePage, resolveShiftWindow, timelineAuditActions } from "./repository.js";
+import type { AgreementStatus, AuditEntry, AuditEvent, AuditOptions, AuditPage, AuditQuery, Candidate, CandidateStage, Employee, FinanceSnapshot, FinanceSummary, IntegrationConnection, Job, Membership, Organisation, Participant, ParticipantContact, ParticipantConsent, ParticipantDocument, ParticipantNote, ParticipantPlan, ParticipantRecordData, ParticipantStatus, ParticipantSummary, Role, ServiceAgreement, Shift, StoredUser, WorkforceSummary } from "../domain.js";
+import { decodeAuditCursor, encodeAuditCursor, listLimits, NOTIFICATION_READ_KEYS_MAX, PARTICIPANT_DOCUMENTS_MAX, RECORD_SHIFT_WINDOW_DAYS, recordLimits, resolvePage, resolveShiftWindow, timelineAuditActions } from "./repository.js";
 import { jobWorkTypeWord, searchWords, type CreateShiftOfferResult, type PublicJobQuery, type RespondShiftOfferResult, type ShiftOffer, type ShiftOfferStatus, type UserWorkspace, type ApplySettings, type CandidateDocument, type CandidateDocumentKind } from "./repository.js";
 import type { AgreementInput, AgreementResult, AgreementStatusResult, ContactInput, CreateCandidateInput, CreateEmployeeInput, CreateJobInput, CreateParticipantInput, CreateShiftInput, DocumentInput, DocumentResult, ListPage, NoteInput, PlanInput, PlanResult, RegisterWorkspaceInput, Repository, ShiftQuery, UpdateJobInput, UpdateParticipantInput, UpdateShiftInput, UpdateShiftResult , AcceptInvitationInput, CreateShiftNoteInput, ReviseShiftNoteInput, ShiftNoteAudio, ShiftNoteQuery, SignInHold } from "./repository.js";
 
@@ -541,6 +541,37 @@ export class MemoryRepository implements Repository {
     const existing = (this.notificationReads.get(key) ?? []).filter((item) => !keys.includes(item));
     this.notificationReads.set(key, [...existing, ...new Set(keys)].slice(-NOTIFICATION_READ_KEYS_MAX));
   }
-  async appendAudit(event: AuditEvent) { this.audits.push({ ...event, id: randomUUID(), createdAt: now() }); }
+  async appendAudit(event: AuditEvent) {
+    const actor = event.actorUserId ? this.users.find((user) => user.id === event.actorUserId) : undefined;
+    this.audits.push({ ...event, actorName: event.actorName ?? (actor ? `${actor.firstName} ${actor.lastName}`.trim() : undefined), id: randomUUID(), createdAt: now() });
+  }
+  async listAuditEvents(organisationId: string, query: AuditQuery): Promise<AuditPage> {
+    const cursor = decodeAuditCursor(query.cursor);
+    const term = query.text?.trim().toLowerCase();
+    // The log is kept in the order it was written: newest first is that order reversed.
+    let rows = this.audits.filter((event) => event.organisationId === organisationId).reverse();
+    if (cursor) { const at = rows.findIndex((event) => event.id === cursor.id); rows = at >= 0 ? rows.slice(at + 1) : rows.filter((event) => (event.createdAt ?? "") < cursor.at); }
+    rows = rows.filter((event) => (!query.from || (event.createdAt ?? "") >= query.from) && (!query.to || (event.createdAt ?? "") < query.to)
+      && (!query.actorUserId || event.actorUserId === query.actorUserId) && (!query.entityType || event.entityType === query.entityType) && (!query.entityId || event.entityId === query.entityId)
+      && (!query.action || (query.action.endsWith(".") ? event.action.startsWith(query.action) : event.action === query.action))
+      && (!term || [event.summary, event.action, event.actorName, event.entityType, event.entityId].some((value) => value?.toLowerCase().includes(term))));
+    const page = rows.slice(0, query.limit);
+    const items: AuditEntry[] = page.map((event) => ({
+      id: event.id!, at: event.createdAt!, ...(event.actorUserId || event.actorName ? { actor: { id: event.actorUserId, name: event.actorName ?? "Unknown person" } } : {}),
+      action: event.action, summary: event.summary ?? event.action, entityType: event.entityType, entityId: event.entityId, changes: event.changes, metadata: event.metadata ?? {},
+      ipAddress: event.ipAddress, userAgent: event.userAgent, requestId: event.requestId,
+    }));
+    const last = page.at(-1);
+    return { items, ...(rows.length > query.limit && last ? { nextCursor: encodeAuditCursor(last.createdAt!, last.id!) } : {}) };
+  }
+  async auditOptions(organisationId: string): Promise<AuditOptions> {
+    const mine = this.audits.filter((event) => event.organisationId === organisationId);
+    const actors = new Map<string, string>();
+    for (const event of mine) if (event.actorUserId) actors.set(event.actorUserId, event.actorName ?? actors.get(event.actorUserId) ?? "Unknown person");
+    return {
+      actors: [...actors].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name)),
+      entityTypes: [...new Set(mine.map((event) => event.entityType))].sort(), actions: [...new Set(mine.map((event) => event.action))].sort(),
+    };
+  }
   async close() {}
 }

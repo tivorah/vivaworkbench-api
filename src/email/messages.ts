@@ -348,3 +348,30 @@ export function paymentFailedEmail(input: { to: string[]; organisation: string }
     button: { label: "Update payment details", url: webUrl("/#/settings?tab=billing") },
   };
 }
+
+/** Export all business data: the download link, to the owner who asked for it. */
+export function dataExportReadyEmail(input: { to: string; firstName: string; organisation: string; url: string; hours: number; downloads: number; includeFiles: boolean }): EmailMessage {
+  return {
+    to: [input.to], organisation: input.organisation,
+    subject: `Your data export for ${input.organisation} is ready`,
+    eyebrow: "Data export", heading: `${input.firstName}, your export is ready`,
+    paragraphs: [
+      `You asked for a copy of everything ${input.organisation} keeps in VivaWorkbench. The button downloads it as a ZIP of spreadsheet (CSV) files${input.includeFiles ? ", with the files your team uploaded" : ""}.`,
+      `The link works for ${input.hours} hours and up to ${input.downloads} downloads, and only while you are an owner of the business. A large business can take a few minutes to download.`,
+      "The export holds personal and health information. Keep it somewhere secure, and don't forward this email.",
+    ],
+    button: { label: "Download the export", url: input.url },
+    footnote: "If you didn't ask for this, cancel the link in Settings › Security & data, change your password, and tell the other owners.",
+  };
+}
+
+/** Export all business data: a heads-up to the business's other owners. No link. */
+export function dataExportRequestedEmail(input: { to: string[]; organisation: string; by: string }): EmailMessage {
+  return {
+    to: input.to, organisation: input.organisation,
+    subject: `A full data export of ${input.organisation} was requested`,
+    eyebrow: "Data export", heading: "Someone asked for a copy of all your records",
+    paragraphs: [`${input.by} asked for a full export of ${input.organisation}'s records. The download link went only to them.`, "If you weren't expecting this, you can cancel the link in Settings › Security & data."],
+    button: { label: "Open settings", url: webUrl("/#/settings") },
+  };
+}

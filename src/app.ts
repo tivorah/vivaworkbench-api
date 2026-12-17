@@ -11,6 +11,7 @@ import { billingRoutes } from "./routes/billing.js";
 import { addPlanCheck } from "./billing/shared.js";
 import { aiUsageRoutes } from "./routes/ai-usage.js";
 import { dashboardRoutes } from "./routes/dashboard.js";
+import { onboardingRoutes } from "./routes/onboarding.js";
 import { recruitmentRoutes } from "./routes/recruitment.js";
 import { participantRoutes } from "./routes/participants.js";
 import { participantRecordRoutes } from "./routes/participant-record.js";
@@ -48,6 +49,10 @@ import { documentRoutes } from "./routes/documents.js";
 import { leadConnectionRoutes } from "./routes/lead-connections.js";
 import { leadRoutes, publicLeadRoutes } from "./routes/leads.js";
 import { eventRoutes } from "./routes/events.js";
+import { dataExportRoutes } from "./routes/data-exports.js";
+import { createDatabaseClient } from "./db/connection.js";
+import { auditRoutes } from "./routes/audit.js";
+import { installAuditRecorder } from "./audit/recorder.js";
 import { createChangeHub } from "./realtime/hub.js";
 import { errorHandler, notFoundHandler } from "./http/errors.js";
 import { createRateLimitStore } from "./security/rate-limit-store.js";
@@ -77,11 +82,23 @@ export function buildApp(options: BuildOptions = {}) {
 
   app.setErrorHandler(errorHandler);
   app.setNotFoundHandler(notFoundHandler);
-  // The API only ever returns JSON (and one redirect), so nothing it serves may load, run or be framed.
-  app.register(helmet, { contentSecurityPolicy: { useDefaults: false, directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"], baseUri: ["'none'"], formAction: ["'none'"] } } });
+  // The API only ever returns JSON (and one redirect), so nothing it serves may load, run or be framed. HTTPS is
+  // remembered for two years on this host and its subdomains. (The public enquiry form sets its own, framable policy.)
+  app.register(helmet, {
+    contentSecurityPolicy: { useDefaults: false, directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"], baseUri: ["'none'"], formAction: ["'none'"] } },
+    strictTransportSecurity: { maxAge: 63_072_000, includeSubDomains: true },
+    xFrameOptions: { action: "deny" },
+    referrerPolicy: { policy: "no-referrer" },
+  });
   // Responses hold personal and health-related records: no browser or intermediary may cache them.
   app.addHook("onSend", async (_request, reply) => { if (!reply.hasHeader("cache-control")) reply.header("cache-control", "no-store"); });
-  const webOrigins = (process.env.WEB_ORIGINS ?? process.env.WEB_ORIGIN ?? "http://localhost:5173").split(",").map((origin) => origin.trim()).filter(Boolean);
+  const webOrigins = (process.env.WEB_ORIGINS ?? process.env.WEB_ORIGIN ?? "http://localhost:5173").split(",").map((origin) => origin.trim().replace(/\/$/, "")).filter(Boolean);
+  // In production the session cookie may only ever be sent from the real web app: its addresses must be set, HTTPS, and exact.
+  if (process.env.NODE_ENV === "production") {
+    if (!process.env.WEB_ORIGINS && !process.env.WEB_ORIGIN) throw new Error("WEB_ORIGINS is required in production (the web app's https:// addresses, comma separated)");
+    const bad = webOrigins.filter((origin) => !/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(origin));
+    if (bad.length) throw new Error(`WEB_ORIGINS must be exact https:// origins in production (no paths or wildcards): ${bad.join(", ")}`);
+  }
   const providerAuth = createProviderAuth({ secret: authSecret, databaseUrl: options.repository ? undefined : process.env.DATABASE_URL, origins: webOrigins });
   // The workspace API is limited to our own web origins and carries the session cookie.
   // The public job endpoints (/v1/public/…) carry no cookie and may be called from any website, e.g. a provider's own careers page.
@@ -99,14 +116,29 @@ export function buildApp(options: BuildOptions = {}) {
     if (origin && !webOrigins.includes(origin)) return reply.code(403).send({ error: { code: "ORIGIN_FORBIDDEN", message: "Request origin is not allowed" } });
   });
   app.register(authPlugin, { repository, auth: providerAuth.auth });
+  // The audit log: every entry goes through one recorder, and writes that record nothing themselves are logged too.
+  installAuditRecorder(app, repository);
   // Live updates: listens for database change announcements (migration 0038). Tests and the in-memory store run without it.
   app.decorate("changes", createChangeHub({ databaseUrl: options.repository ? undefined : process.env.DATABASE_URL, log: app.log }));
 
-  app.get("/health", async () => ({ status: "ok", service: "vivaworkbench-api" }));
+  // For uptime monitors and the container health check, with no session. /health says the process is up and answers
+  // without touching the database (or the database-backed rate limiter). /health/ready also checks the database can
+  // answer within two seconds. Neither says anything about versions, hosts or errors.
+  const healthDatabase = !options.repository && process.env.DATABASE_URL ? createDatabaseClient(process.env.DATABASE_URL) : undefined;
+  app.get("/health", { config: { rateLimit: false } }, async () => ({ status: "ok", service: "vivaworkbench-api" }));
+  app.get("/health/ready", { config: { rateLimit: false } }, async (_request, reply) => {
+    if (!healthDatabase) return { status: "ok" };
+    const ready = await Promise.race([
+      healthDatabase`select 1`.then(() => true, () => false),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2_000).unref()),
+    ]);
+    return ready ? { status: "ok" } : reply.code(503).header("retry-after", "5").send({ status: "unavailable" });
+  });
   app.register(async (api) => {
     addPlanCheck(api);
     api.register(authRoutes, { prefix: "/auth" });
     api.register(dashboardRoutes);
+    api.register(onboardingRoutes);
     api.register(recruitmentRoutes);
     api.register(participantRoutes);
     api.register(participantRecordRoutes);
@@ -146,9 +178,11 @@ export function buildApp(options: BuildOptions = {}) {
     api.register(leadConnectionRoutes);
     api.register(publicLeadRoutes);
     api.register(eventRoutes);
+    api.register(dataExportRoutes);
+    api.register(auditRoutes);
   }, { prefix: "/v1" });
 
-  app.addHook("onClose", async () => { await app.changes.close(); await repository.close(); await rateLimitStore?.close(); await providerAuth.close(); });
+  app.addHook("onClose", async () => { await app.changes.close(); await repository.close(); await rateLimitStore?.close(); await healthDatabase?.end(); await providerAuth.close(); });
 
   return app;
 }

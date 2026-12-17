@@ -7,7 +7,7 @@ import { appAccessFor } from "../app-access/shared.js";
 import { ACCESS_CODE_DAYS, LINK_CODE_LIFETIMES } from "../app-access/store.js";
 import { businessLinkEmail } from "../email/messages.js";
 import { emailConfigured, sendEmail } from "../email/send.js";
-import type { OrganisationMember, PermissionMap, Resource, Role, SessionPrincipal } from "../domain.js";
+import type { AuditChanges, OrganisationMember, PermissionMap, Resource, Role, SessionPrincipal } from "../domain.js";
 
 const INVITATION_TTL_MS = 7 * 86_400_000;
 
@@ -75,8 +75,8 @@ export const accessRoutes: FastifyPluginAsync = async (app) => {
   app.addHook("preHandler", app.requireAuth);
   const canRead = requirePermission("access", "read");
   const canManage = requirePermission("access", "manage");
-  const audit = (request: FastifyRequest, action: string, entityType: string, entityId: string, metadata?: Record<string, unknown>) =>
-    app.repository.appendAudit({ organisationId: request.principal!.organisation.id, actorUserId: request.principal!.id, action, entityType, entityId, requestId: request.id, ipAddress: request.ip, metadata });
+  const audit = (request: FastifyRequest, action: string, entityType: string, entityId: string, metadata?: Record<string, unknown>, changes?: AuditChanges) =>
+    app.repository.appendAudit({ organisationId: request.principal!.organisation.id, actorUserId: request.principal!.id, action, entityType, entityId, requestId: request.id, ipAddress: request.ip, metadata, changes });
 
   /**
    * Who may change a member at all. Returns an error already sent, or undefined when allowed.
@@ -132,7 +132,8 @@ export const accessRoutes: FastifyPluginAsync = async (app) => {
 
     const result = await app.repository.updateMemberRole(organisationId, target.userId, { role: next.role, customRoleId: next.customRoleId });
     if (!result.ok) return notFound(reply, result.reason === "role_not_found" ? "Role" : "Member");
-    await audit(request, "member.role_changed", "user", target.userId, { from: target.customRole?.name ?? builtInRoleLabels[target.role].name, to: next.name });
+    const fromName = target.customRole?.name ?? builtInRoleLabels[target.role].name;
+    await audit(request, "member.role_changed", "user", target.userId, { from: fromName, to: next.name, member: `${target.firstName} ${target.lastName}`.trim() }, { fields: ["role"], before: { role: fromName }, after: { role: next.name } });
     return { data: result.member };
   });
 
@@ -147,7 +148,7 @@ export const accessRoutes: FastifyPluginAsync = async (app) => {
     if (status === "suspended" && target.role === "owner" && await app.repository.countActiveOwners(organisationId) <= 1) return reply.code(409).send({ error: { code: "LAST_OWNER", message: "The workspace needs at least one active owner" } });
     const member = await app.repository.setMemberStatus(organisationId, target.userId, status);
     if (!member) return notFound(reply, "Member");
-    await audit(request, status === "suspended" ? "member.suspended" : "member.reactivated", "user", target.userId);
+    await audit(request, status === "suspended" ? "member.suspended" : "member.reactivated", "user", target.userId, { member: `${target.firstName} ${target.lastName}`.trim() }, { fields: ["status"], before: { status: target.status }, after: { status } });
     return { data: member };
   });
 
